@@ -2189,22 +2189,29 @@ static void qrfRenderValue(Qrf *p, sqlite3_str *pOut, int iCol){
           break;
         }
         default: {
-          const void *pBlob = sqlite3_column_blob(p->pStmt,iCol);
-          int nBlob = sqlite3_column_bytes(p->pStmt,iCol);
-          int rc;
-          qrfWrite(p);
-          if( nBlob==0 ){
-            /* no-op */
-          }else if( p->spec.eEsc==QRF_ESC_Off ){
-            rc = p->spec.xWrite(p->spec.pWriteArg,pBlob,nBlob);
-            if( rc ){
-              qrfError(p, rc, "Failed to write %d bytes of BLOB output", nBlob);
-            }
+          if( p->spec.eBlob==QRF_BLOB_Auto && p->spec.eStyle==QRF_STYLE_Html ){
+            const char *zTxt = (const char*)sqlite3_column_text(p->pStmt,iCol);
+            qrfEncodeText(p, pOut, zTxt);
           }else{
-            sqlite3_str_append(pOut, pBlob, nBlob);
-            qrfEscape(p->spec.eEsc, pOut, 0);
+            const void *pBlob = sqlite3_column_blob(p->pStmt,iCol);
+            int nBlob = sqlite3_column_bytes(p->pStmt,iCol);
+            int rc;
             qrfWrite(p);
+            if( nBlob==0 ){
+              /* no-op */
+            }else if( p->spec.eEsc==QRF_ESC_Off ){
+              rc = p->spec.xWrite(p->spec.pWriteArg,pBlob,nBlob);
+              if( rc ){
+                qrfError(p, rc, "Failed to write %d bytes of BLOB output",
+                         nBlob);
+              }
+            }else{
+              sqlite3_str_append(pOut, pBlob, nBlob);
+              qrfEscape(p->spec.eEsc, pOut, 0);
+              qrfWrite(p);
+            }
           }
+          break;
         }
       }
       break;
@@ -4001,6 +4008,7 @@ qrf_reinit:
       case QRF_TEXT_Csv:  p->spec.eBlob = QRF_BLOB_Tcl;  break;
       case QRF_TEXT_Tcl:  p->spec.eBlob = QRF_BLOB_Tcl;  break;
       case QRF_TEXT_Json: p->spec.eBlob = QRF_BLOB_Json; break;
+      case QRF_TEXT_Html: p->spec.eBlob = QRF_BLOB_Auto; break;
       default:            p->spec.eBlob = QRF_BLOB_Text; break;
     }
   }
@@ -7953,6 +7961,7 @@ static const struct OptName {
     { OPT_MASK(31),          "ExistsToJoin" },
     { OPT_MASK(32),          "UnionLimit" },
     { OPT_MASK(33),          "HavingToWhere" },
+    { OPT_MASK(34),          "OmitStmtJrnl" },
     /* Special names */
     { 0xffffffffffffffffULL, "All" },
     { 0x0000000000000000ULL, "None" },
@@ -10322,7 +10331,7 @@ int sqlite3_series_init(
 ** production use.  The interface might change.  This file might go out
 ** of support and disappear at any moment.  Do not depend on this extension.
 **
-** Apparent from comments in the code, this extension is undocumented.
+** Apart from comments in the code, this extension is undocumented.
 **
 ** This SQLite extension implements the SQL function tryeval(). The tryeval()
 ** function takes zero or more arguments, each of which is an SQL statement.
@@ -10336,6 +10345,10 @@ int sqlite3_series_init(
 **
 ** Update:  Also the expire(V) and expire(V,N) functions.  See comments
 ** below for details.
+**
+** Update (2026-11-24):  If any argument to tryeval() is the magic string
+** "FAIL" then if the next argument returns an error, that error is
+** propagated up to the caller of tryeval() instead of being ignored.
 **
 ** The purpose of this function is to help evaluate recursive
 ** behavior, and expecially the bug report at
@@ -10367,11 +10380,16 @@ static void tryEvalFunc(
   int bDone = 0;          /* True if a row with non-NULL first column seen */
   int rc;                 /* Result from sqlite3 API calls */
   int i;                  /* Loop counter */
+  int bFail = 0;          /* True if "FAIL" seen */
 
   db = sqlite3_context_db_handle(context);
   for(i=0; !bDone && i<argc; i++){
     zSql = (const char*)sqlite3_value_text(argv[i]);
     if( zSql==0 ) continue;
+    if( strcmp(zSql,"FAIL")==0){
+      bFail = 1;
+      continue;
+    }
     rc = sqlite3_prepare_v2(db, zSql, -1, &pStmt, 0);
     if( rc==SQLITE_OK ){
       while( (rc = sqlite3_step(pStmt))==SQLITE_ROW ){
@@ -10380,8 +10398,18 @@ static void tryEvalFunc(
         bDone = 1;
         break;
       }
+    }else if( bFail ){
+      sqlite3_result_error(context, sqlite3_errmsg(db), -1);
+      sqlite3_result_error_code(context, rc);
+      sqlite3_finalize(pStmt);
+      break;
     }
-    sqlite3_finalize(pStmt);
+    rc = sqlite3_finalize(pStmt);
+    if( bFail && rc ){
+      sqlite3_result_error(context, sqlite3_errmsg(db), -1);
+      sqlite3_result_error_code(context, rc);
+      break;
+    }
   }
 }
 
@@ -11982,6 +12010,18 @@ static int completionClose(sqlite3_vtab_cursor *cur){
 }
 
 /*
+** Propagate the most recent error message from the database
+** connection into the virtual table. Returns rc unless copying
+** of the error fails, in which case it returns SQLITE_NOMEM.
+*/
+static int completionError(completion_cursor *pCur, int rc){
+  sqlite3_vtab *pVtab = pCur->base.pVtab;
+  sqlite3_free(pVtab->zErrMsg);
+  pVtab->zErrMsg = sqlite3_mprintf("%s", sqlite3_errmsg(pCur->db));
+  return pVtab->zErrMsg ? rc : SQLITE_NOMEM;
+}
+
+/*
 ** Advance a completion_cursor to its next row of output.
 **
 ** The ->ePhase, ->j, and ->pStmt fields of the completion_cursor object
@@ -12015,8 +12055,9 @@ static int completionNext(sqlite3_vtab_cursor *cur){
       }
       case COMPLETION_DATABASES: {
         if( pCur->pStmt==0 ){
-          sqlite3_prepare_v2(pCur->db, "PRAGMA database_list", -1,
-                             &pCur->pStmt, 0);
+          rc = sqlite3_prepare_v2(pCur->db, "PRAGMA database_list", -1,
+                                  &pCur->pStmt, 0);
+          if( rc ) return completionError(pCur, rc);
         }
         iCol = 1;
         eNextPhase = COMPLETION_TABLES;
@@ -12028,7 +12069,12 @@ static int completionNext(sqlite3_vtab_cursor *cur){
           sqlite3_str* pStr = sqlite3_str_new(pCur->db);
           char *zSql = 0;
           const char *zSep = "";
-          sqlite3_prepare_v2(pCur->db, "PRAGMA database_list", -1, &pS2, 0);
+          rc = sqlite3_prepare_v2(pCur->db, "PRAGMA database_list", -1,
+                                  &pS2, 0);
+          if( rc ){
+            sqlite3_free(sqlite3_str_finish(pStr));
+            return completionError(pCur, rc);
+          }
           while( sqlite3_step(pS2)==SQLITE_ROW ){
             const char *zDb = (const char*)sqlite3_column_text(pS2, 1);
             sqlite3_str_appendf(pStr,
@@ -12042,10 +12088,10 @@ static int completionNext(sqlite3_vtab_cursor *cur){
           zSql = sqlite3_str_finish(pStr);
           if( zSql==0 ) return SQLITE_NOMEM;
           if( rc==SQLITE_OK ){
-            sqlite3_prepare_v2(pCur->db, zSql, -1, &pCur->pStmt, 0);
+            rc = sqlite3_prepare_v2(pCur->db, zSql, -1, &pCur->pStmt, 0);
           }
           sqlite3_free(zSql);
-          if( rc ) return rc;
+          if( rc ) return completionError(pCur, rc);
         }
         iCol = 0;
         eNextPhase = COMPLETION_COLUMNS;
@@ -12057,7 +12103,12 @@ static int completionNext(sqlite3_vtab_cursor *cur){
           sqlite3_str *pStr = sqlite3_str_new(pCur->db);
           char *zSql = 0;
           const char *zSep = "";
-          sqlite3_prepare_v2(pCur->db, "PRAGMA database_list", -1, &pS2, 0);
+          rc = sqlite3_prepare_v2(pCur->db, "PRAGMA database_list", -1,
+                                  &pS2, 0);
+          if( rc ){
+            sqlite3_free(sqlite3_str_finish(pStr));
+            return completionError(pCur, rc);
+          }
           while( sqlite3_step(pS2)==SQLITE_ROW ){
             const char *zDb = (const char*)sqlite3_column_text(pS2, 1);
             sqlite3_str_appendf(pStr,
@@ -12073,10 +12124,10 @@ static int completionNext(sqlite3_vtab_cursor *cur){
           zSql = sqlite3_str_finish(pStr);
           if( zSql==0 ) return SQLITE_NOMEM;
           if( rc==SQLITE_OK ){
-            sqlite3_prepare_v2(pCur->db, zSql, -1, &pCur->pStmt, 0);
+            rc = sqlite3_prepare_v2(pCur->db, zSql, -1, &pCur->pStmt, 0);
           }
           sqlite3_free(zSql);
-          if( rc ) return rc;
+          if( rc ) return completionError(pCur, rc);
         }
         iCol = 0;
         eNextPhase = COMPLETION_EOF;
@@ -12096,7 +12147,7 @@ static int completionNext(sqlite3_vtab_cursor *cur){
         rc = sqlite3_finalize(pCur->pStmt);
         pCur->pStmt = 0;
         pCur->ePhase = eNextPhase;
-        if( rc ) return rc;
+        if( rc ) return completionError(pCur, rc);
         continue;
       }
     }
@@ -12992,6 +13043,10 @@ int sqlite3_appendvfs_init(
 #ifdef APPENDVFS_TEST
   if( rc==SQLITE_OK ){
     rc = sqlite3_auto_extension((void(*)(void))apndvfsRegister);
+    if( rc!=SQLITE_OK ){
+      /* The extension is about to be unloaded, so remove its VFS. */
+      sqlite3_vfs_unregister(&apnd_vfs);
+    }
   }
 #endif
   if( rc==SQLITE_OK ) rc = SQLITE_OK_LOAD_PERMANENTLY;
@@ -29563,7 +29618,14 @@ static int shell_exec(
   if( pArg->mode.bAutoScreenWidth ){
     spec.nScreenWidth = shellScreenWidth();
   }
-  if( spec.eBlob==QRF_BLOB_Auto ){
+  if( spec.eBlob==QRF_BLOB_Auto
+   && eStyle!=QRF_STYLE_Json
+   && eStyle!=QRF_STYLE_JObject
+   && eStyle!=QRF_STYLE_Insert
+   && eStyle!=QRF_STYLE_Html
+  ){
+    /* The JSON and INSERT styles override eText, so for them the blob
+    ** format is chosen later, within QRF. */
     switch( spec.eText ){
       case QRF_TEXT_Relaxed: /* fall through */
       case QRF_TEXT_Sql:  spec.eBlob = QRF_BLOB_Sql;   break;
@@ -30254,8 +30316,8 @@ static const char *(azHelp[]) = {
   ".sha3sum ...             Compute a SHA3 hash of database content",
   "    Options:",
   "      --schema              Also hash the sqlite_schema table",
-  "      --sha3-224            Use the sha3-224 algorithm",
-  "      --sha3-256            Use the sha3-256 algorithm (default)",
+  "      --sha3-224            Use the sha3-224 algorithm (default)",
+  "      --sha3-256            Use the sha3-256 algorithm",
   "      --sha3-384            Use the sha3-384 algorithm",
   "      --sha3-512            Use the sha3-512 algorithm",
   "    Any other argument is a LIKE pattern for tables to hash",
@@ -31401,6 +31463,7 @@ static void open_db(ShellState *p, int openFlags){
         aData = readHexDb(p, &nData);
       }
       if( aData==0 ){
+        free(zToFree);
         return;
       }
       rc = sqlite3_deserialize(p->db, "main", aData, nData, nData,
@@ -32797,10 +32860,11 @@ static int lintFkeyIndexes(
         break;
       }else{
         if( bGroupByParent
-        && (bVerbose || res==0)
-        && (zPrev==0 || sqlite3_stricmp(zParent, zPrev))
+         && (bVerbose || res==0)
+         && (zPrev==0 || sqlite3_stricmp(zParent, zPrev))
         ){
-          cli_printf(out, "-- Parent table %s\n", zParent);
+          cli_printf(out, "-- Parent table %s\n", 
+            strchr(zParent,'\n')!=0 ? "(REDACTED)" : zParent);
           sqlite3_free(zPrev);
           zPrev = sqlite3_mprintf("%s", zParent);
         }
@@ -34188,12 +34252,14 @@ static int pickStr(const char *zArg, char **pzErr, ...){
   sqlite3_str *pMsg;
   va_list ap;
   va_start(ap, pzErr);
+  if( pzErr ) *pzErr = 0;
   i = 0;
   while( (z = va_arg(ap,const char*))!=0 && z[0]!=0 ){
-    if( cli_strcmp(zArg, z)==0 ) return i;
+    if( cli_strcmp(zArg, z)==0 ) break;
     i++;
   }
   va_end(ap);
+  if( z!=0 && z[0]!=0 ) return i;
   if( pzErr==0 ) return -1;
   n = i;
   pMsg = sqlite3_str_new(0);
@@ -34837,25 +34903,31 @@ static int dotCmdMode(ShellState *p){
         return 1;
       }
     }else if( pickStr(z,0,"-blob","-blob-quote","")>=0 ){
+      char *zErr = 0;
       if( (++i)>=nArg ){
         dotCmdError(p, i-1, "missing argument", 0);
         return 1;
       }
-      k = pickStr(azArg[i], 0,
+      k = pickStr(azArg[i], &zErr,
                     "auto", "text", "sql", "hex", "tcl", "json", "size", "");
         /*           0       1       2      3      4      5       6
         ** Must match QRF_BLOB_xxxx values.  See also tag-20251124a */
-      if( k>=0 ){
+      if( k<0 ){
+        dotCmdError(p, i, "unknown blob format", "%z", zErr);
+      }else{
         p->mode.spec.eBlob = k & 0xff;
       }
       chng = 1;
     }else if( optionMatch(z,"border") ){
+      char *zErr = 0;
       if( (++i)>=nArg ){
         dotCmdError(p, i-1, "missing argument", 0);
         return 1;
       }
-      k = pickStr(azArg[i], 0, "auto", "off", "on", "");
-      if( k>=0 ){
+      k = pickStr(azArg[i], &zErr, "auto", "off", "on", "");
+      if( k<0 ){
+        dotCmdError(p, i, "unknown border", "%z", zErr);
+      }else{
         p->mode.spec.bBorder = k & 0x3;
       }
       chng = 1;
@@ -34936,29 +35008,26 @@ static int dotCmdMode(ShellState *p){
       p->mode.spec.eBlob = QRF_BLOB_Auto;
       chng = 1;
     }else if( optionMatch(z,"quote") ){
-      if( i+1<nArg
-       && azArg[i+1][0]!='-'
-       && (iMode>0 || strcmp(azArg[i+1],"off")==0 || modeFind(p, azArg[i+1])<0)
-      ){
-        /* --quote is followed by an argument other that is not an option
-        ** or a mode name.  See it must be a boolean or a keyword to describe
-        ** how to set quoting. */
+      /* The argument to --quote is optional.  A quoting keyword always
+      ** belongs to --quote, even when it is also the name of a mode.
+      ** Any other word is an error, unless it is an option or a mode
+      ** name that can be processed on its own. */
+      const char *zQ = i+1<nArg ? azArg[i+1] : 0;
+      k = zQ==0 ? -1 : pickStr(zQ, 0, "off", "on", "sql", "csv", "html",
+                               "tcl", "json", "relaxed", "no", "yes", "0",
+                               "1", "");
+      if( k>=0 ){
         i++;
-        if( (k = pickStr(azArg[i],0,"no","yes","0","1",""))>=0 ){
-          k &= 1;   /* 0 for "off".  1 for "on". */
-        }else{
-          char *zErr = 0;
-          k = pickStr(azArg[i],&zErr,
-                 "off","on","sql","csv","html","tcl","json","relaxed","");
-              /*  0     1    2     3     4      5     6      7   */
-          if( k<0 ){
-            dotCmdError(p, i, "unknown", "%z", zErr);
-            return 1;
-          }
-        }
+        if( k>=8 ) k &= 1;  /* "no","0" = off. "yes","1" = on */
+      }else if( zQ && zQ[0]!='-' && (iMode>0 || modeFind(p, zQ)<0) ){
+        char *zErr = 0;
+        pickStr(zQ, &zErr,
+                "off","on","sql","csv","html","tcl","json","relaxed",""
+              /* 0     1    2     3     4      5     6      7   */);
+        dotCmdError(p, i+1, "unknown", "%z", zErr);
+        return 1;
       }else{
-        /* (Legacy) no following boolean argument.  Turn quoting on */ 
-        k = 1;
+        k = 1;  /* (Legacy) A --quote with no argument turns quoting on */
       }
       switch( k ){
         case 1:  /* on */
@@ -37208,6 +37277,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
     }else{
       cli_puts("ANALYZE sqlite_schema;\n", p->out);
       data.mode.eMode = MODE_Insert;
+      data.mode.spec.eText = QRF_TEXT_Sql;
       if( hasStat[1] ){
         data.mode.spec.zTableName = "sqlite_stat1";
         shell_exec(&data, "SELECT * FROM sqlite_stat1", 0);
@@ -41344,10 +41414,10 @@ int SQLITE_CDECL main(int argc, char **argv){
       if( z[2] ){
         char *zSaved = argv[i];
         argv[i] = &z[2];
-        arDotCommand(&data, 1, argv+(i-1), argc-(i-1));
+        rc = arDotCommand(&data, 1, argv+(i-1), argc-(i-1));
         argv[i] = zSaved;
       }else{
-        arDotCommand(&data, 1, argv+i, argc-i);
+        rc = arDotCommand(&data, 1, argv+i, argc-i);
       }
       readStdin = 0;
       stdin_is_interactive = 0;
