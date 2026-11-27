@@ -140105,7 +140105,7 @@ static void percentCompute(sqlite3_context *pCtx, int bIsFinal){
   if( p==0 ) return;
   if( p->a==0 ) return;
   if( p->nUsed ){
-    ix = p->rPct*(p->nUsed-1);
+    ix = p->rPct*(double)(sqlite3_int64)(p->nUsed-1);
     i1 = (unsigned)ix;
     if( p->bSorted==0 ){
       /* In cases where bIsFinal is non-zero, setting Percentile.bSorted

@@ -44,10 +44,10 @@ echo CL_EXIT=%ERRORLEVEL% >> %OUT%\build.log
 拡張側の確認は、`cl` に次を足して同様にビルドする（既定では compile されない `rtree` などの修正を確かめるため）:
 
 ```
--DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_GEOPOLY -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_UNLOCK_NOTIFY
+-DSQLITE_ENABLE_PERCENTILE -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS4 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_GEOPOLY -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_STAT4 -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_SESSION -DSQLITE_ENABLE_PREUPDATE_HOOK -DSQLITE_ENABLE_UNLOCK_NOTIFY
 ```
 
-`test.c` は、`sqlite3_exec` で次のような SQL を流して結果を目で確認する程度でよい: 64bit 整数の境界値の insert と order by、`sum`/`total`、`json_extract`・`jsonb`（巨大整数、`0xFFFFFFFFFFFFFFFF`）、`abs(-0.0)`、`cast(1e30 as integer)`。
+`test.c` は、`sqlite3_exec` で次のような SQL を流して結果を目で確認する程度でよい: 64bit 整数の境界値の insert と order by、`sum`/`total`、`json_extract`・`jsonb`（巨大整数、`0xFFFFFFFFFFFFFFFF`）、`abs(-0.0)`、`cast(1e30 as integer)`、`percentile`/`percentile_cont`/`percentile_disc`。
 
 ## VC6 を阻む典型的な要素（過去に見つかったもの）
 
