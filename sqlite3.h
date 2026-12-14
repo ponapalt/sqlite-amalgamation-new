@@ -148,10 +148,10 @@ extern "C" {
 */
 #define SQLITE_VERSION        "3.56.0"
 #define SQLITE_VERSION_NUMBER 3056000
-#define SQLITE_SOURCE_ID      "2026-12-11 14:23:59 e6a7018e32f5e4e9d47e0e2fe20d1dae60d2bd57bb01cb19dab-experimental"
+#define SQLITE_SOURCE_ID      "2026-12-13 22:28:34 8b89c6bb096739963f49d7d21480604c2fe16ff5d7dd936bb05-experimental"
 #define SQLITE_SCM_BRANCH     "unknown"
 #define SQLITE_SCM_TAGS       "unknown"
-#define SQLITE_SCM_DATETIME   "2026-12-11T14:23:59.243Z"
+#define SQLITE_SCM_DATETIME   "2026-12-13T22:28:34.235Z"
 
 /*
 ** CAPI3REF: Run-Time Library Version Numbers

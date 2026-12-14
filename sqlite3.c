@@ -18,7 +18,7 @@
 ** separate file. This file contains only code for the core SQLite library.
 **
 ** The content in this amalgamation comes from Fossil check-in
-** e6a7018e32f5e4e9d47e0e2fe20d1dae60d2 with changes in files:
+** 8b89c6bb096739963f49d7d21480604c2fe1 with changes in files:
 **
 **    
 */
@@ -470,10 +470,10 @@ extern "C" {
 */
 #define SQLITE_VERSION        "3.56.0"
 #define SQLITE_VERSION_NUMBER 3056000
-#define SQLITE_SOURCE_ID      "2026-12-11 14:23:59 e6a7018e32f5e4e9d47e0e2fe20d1dae60d2bd57bb01cb19dab-experimental"
+#define SQLITE_SOURCE_ID      "2026-12-13 22:28:34 8b89c6bb096739963f49d7d21480604c2fe16ff5d7dd936bb05-experimental"
 #define SQLITE_SCM_BRANCH     "unknown"
 #define SQLITE_SCM_TAGS       "unknown"
-#define SQLITE_SCM_DATETIME   "2026-12-11T14:23:59.243Z"
+#define SQLITE_SCM_DATETIME   "2026-12-13T22:28:34.235Z"
 
 /*
 ** CAPI3REF: Run-Time Library Version Numbers
@@ -22955,6 +22955,7 @@ SQLITE_PRIVATE void sqlite3AlterSetNotNull(Parse*, SrcList*, Token*, Token*);
 SQLITE_PRIVATE i64 sqlite3GetToken(const unsigned char *, int *);
 SQLITE_PRIVATE void sqlite3NestedParse(Parse*, const char*, ...);
 SQLITE_PRIVATE void sqlite3ExpirePreparedStatements(sqlite3*, int);
+SQLITE_PRIVATE void sqlite3ExpireRunningStatements(sqlite3*);
 SQLITE_PRIVATE void sqlite3ExpireStmtsUsingSchema(sqlite3*, int, Vdbe*);
 SQLITE_PRIVATE void sqlite3CodeRhsOfIN(Parse*, Expr*, int, int);
 SQLITE_PRIVATE int sqlite3CodeSubselect(Parse*, Expr*);
@@ -92642,7 +92643,10 @@ SQLITE_PRIVATE int sqlite3VdbeHalt(Vdbe *p){
     }else if( eStatementOp==0 ){
       if( p->rc==SQLITE_OK || p->errorAction==OE_Fail ){
         eStatementOp = SAVEPOINT_RELEASE;
-      }else if( p->errorAction==OE_Abort ){
+      }else if( p->errorAction==OE_Abort || sqlite3VtabInSync(db) ){
+        /* Roll back only this statement if this is OR ABORT, or if the
+        ** transaction is already ending inside a virtual table xSync,
+        ** xCommit, or xRollback method. */
         eStatementOp = SAVEPOINT_ROLLBACK;
       }else{
         sqlite3RollbackAll(db, SQLITE_ABORT_ROLLBACK);
@@ -94524,6 +94528,24 @@ SQLITE_PRIVATE void sqlite3ExpirePreparedStatements(sqlite3 *db, int iCode){
   Vdbe *p;
   for(p = db->pVdbe; p; p=p->pVNext){
     p->expired = iCode+1;
+  }
+}
+
+/*
+** Expire (urgently) every prepared statement that is currently running
+** inside sqlite3VdbeExec() and that might write.  This is called when
+** the transaction is rolled back by an SQL statement that is nested
+** inside another, for example one run by an SQL function or a virtual
+** table method.  The outer writers may not open new b-tree cursors after
+** that, since their write transaction is gone.  OP_OpenRead and
+** OP_OpenWrite check the expired flag and fail with SQLITE_ABORT_ROLLBACK.
+** Outer statements that only read are left alone, since the b-trees keep
+** a read transaction open for them.
+*/
+SQLITE_PRIVATE void sqlite3ExpireRunningStatements(sqlite3 *db){
+  Vdbe *p;
+  for(p = db->pVdbe; p; p=p->pVNext){
+    if( p->bInExec && p->readOnly==0 ) p->expired = 1;
   }
 }
 
@@ -102148,6 +102170,15 @@ case OP_Savepoint: {
   p1 = pOp->p1;
   zName = pOp->p4.z;
 
+  /* A virtual table xSync, xCommit, or xRollback method may not start
+  ** or end a savepoint, since the transaction is already ending. */
+  if( sqlite3VtabInSync(db) ){
+    sqlite3VdbeError(p, "cannot use savepoints while a virtual table "
+                        "transaction is ending");
+    rc = SQLITE_LOCKED;
+    goto abort_due_to_error;
+  }
+
   /* Assert that the p1 parameter is valid. Also that if there is no open
   ** transaction, then there cannot be any savepoints.
   */
@@ -105575,6 +105606,8 @@ case OP_ParseSchema: {
 #ifndef SQLITE_OMIT_ALTERTABLE
   if( pOp->p4.z==0 ){
     assert( pOp->p5!=0 );
+    /* Do not free a schema that a virtual table constructor is using */
+    if( db->nSchemaLock ) goto abort_due_to_schema_busy;
     sqlite3ExpireStmtsUsingSchema(db, iDb, p);
     sqlite3SchemaClear(db->aDb[iDb].pSchema);
     db->mDbFlags &= ~DBFLAG_SchemaKnownOk;
@@ -106607,6 +106640,7 @@ case OP_JournalMode: {    /* out2 */
 */
 case OP_Vacuum: {
   assert( p->readOnly==0 );
+  if( db->pParse ) goto abort_due_to_schema_busy;
   rc = sqlite3RunVacuum(&p->zErrMsg, db, pOp->p1,
                         pOp->p2 ? &aMem[pOp->p2] : 0);
   if( rc ) goto abort_due_to_error;
@@ -106826,9 +106860,14 @@ case OP_VOpen: {             /* ncycle */
     goto abort_due_to_error;
   }
   pModule = pVtab->pModule;
+  /* Count the new cursor now, so that xOpen cannot drop the table */
+  pVtab->nRef++;
   rc = pModule->xOpen(pVtab, &pVCur);
   sqlite3VtabImportErrmsg(p, pVtab);
-  if( rc ) goto abort_due_to_error;
+  if( rc ){
+    pVtab->nRef--;
+    goto abort_due_to_error;
+  }
 
   /* Initialize sqlite3_vtab_cursor base class */
   pVCur->pVtab = pVtab;
@@ -106837,9 +106876,9 @@ case OP_VOpen: {             /* ncycle */
   pCur = allocateCursor(p, pOp->p1, 0, CURTYPE_VTAB);
   if( pCur ){
     pCur->uc.pVCur = pVCur;
-    pVtab->nRef++;
   }else{
     assert( db->mallocFailed );
+    pVtab->nRef--;
     pModule->xClose(pVCur);
     goto no_mem;
   }
@@ -106879,8 +106918,10 @@ case OP_VCheck: {             /* out2 */
   assert( pModule->xIntegrity!=0 );
   sqlite3VtabLock(pTab->u.vtab.p);
   assert( pOp->p1>=0 && pOp->p1<db->nDb );
+  pVtab->nRef++;  /* Do not let xIntegrity drop the table */
   rc = pModule->xIntegrity(pVtab, db->aDb[pOp->p1].zDbSName, pTab->zName,
                            pOp->p3, &zErr);
+  pVtab->nRef--;
   sqlite3VtabUnlock(pTab->u.vtab.p);
   if( rc ){
     sqlite3_free(zErr);
@@ -107119,7 +107160,9 @@ case OP_VRename: {
   testcase( pName->enc==SQLITE_UTF16LE );
   rc = sqlite3VdbeChangeEncoding(pName, SQLITE_UTF8);
   if( rc ) goto abort_due_to_error;
+  pVtab->nRef++;  /* Do not let xRename drop the table */
   rc = pVtab->pModule->xRename(pVtab, pName->z);
+  pVtab->nRef--;
   if( isLegacy==0 ) db->flags &= ~(u64)SQLITE_LegacyAlter;
   sqlite3VtabImportErrmsg(p, pVtab);
   p->expired = 0;
@@ -107191,7 +107234,9 @@ case OP_VUpdate: {
       pX++;
     }
     db->vtabOnConflict = pOp->p5;
+    pVtab->nRef++;  /* Do not let xUpdate drop the table */
     rc = pModule->xUpdate(pVtab, nArg, apArg, &rowid);
+    pVtab->nRef--;
     db->vtabOnConflict = vtabOnConflict;
     sqlite3VtabImportErrmsg(p, pVtab);
     if( rc==SQLITE_OK && pOp->p1 ){
@@ -128834,6 +128879,13 @@ static void attachFunc(
   if( zFile==0 ) zFile = "";
   if( zName==0 ) zName = "";
 
+  /* The statement being prepared might hold pointers into db->aDb[] */
+  if( db->pParse ){
+    zErrDyn = sqlite3MPrintf(db, "cannot ATTACH database while another "
+                                 "statement is being prepared");
+    goto attach_error;
+  }
+
 #ifndef SQLITE_OMIT_DESERIALIZE
 # define REOPEN_AS_MEMDB(db)  (db->init.reopenMemdb)
 #else
@@ -129050,6 +129102,11 @@ static void detachFunc(
   UNUSED_PARAMETER(NotUsed);
 
   if( zName==0 ) zName = "";
+  if( db->pParse ){
+    sqlite3_snprintf(sizeof(zErr),zErr, "cannot DETACH database while "
+                                        "another statement is being prepared");
+    goto detach_error;
+  }
   for(i=0; i<db->nDb; i++){
     pDb = &db->aDb[i];
     if( pDb->pBt==0 ) continue;
@@ -130335,11 +130392,13 @@ SQLITE_PRIVATE void sqlite3ResetAllSchemasOfConnection(sqlite3 *db){
   }
   sqlite3ExpirePreparedStatements(db, 0);
   db->mDbFlags &= ~(DBFLAG_SchemaChange|DBFLAG_SchemaKnownOk);
-  sqlite3VtabUnlockList(db);
-  sqlite3BtreeLeaveAll(db);
   if( db->nSchemaLock==0 ){
     sqlite3CollapseDatabaseArray(db);
   }
+  /* Run xDisconnect only after the aDb[] array is consistent again, as
+  ** xDisconnect might run SQL that reads the schema. */
+  sqlite3VtabUnlockList(db);
+  sqlite3BtreeLeaveAll(db);
 }
 
 /*
@@ -166793,10 +166852,14 @@ static VTable *vtabDisconnectAll(sqlite3 *db, Table *p){
 /*
 ** Table *p is a virtual table. This function removes the VTable object
 ** for table *p associated with database connection db from the linked
-** list in p->pVTab. It also decrements the VTable ref count. This is
-** used when closing database connection db to free all of its VTable
-** objects without disturbing the rest of the Schema object (which may
-** be being used by other shared-cache connections).
+** list in p->pVTab and moves it to the db->pDisconnect list.  The caller
+** must later call sqlite3VtabUnlockList() to decrement the VTable ref
+** count.  This is used when closing database connection db to free all
+** of its VTable objects without disturbing the rest of the Schema object
+** (which may be being used by other shared-cache connections).
+**
+** The xDisconnect method is not called here because it might run SQL
+** that changes the schema while the caller is walking it.
 */
 SQLITE_PRIVATE void sqlite3VtabDisconnect(sqlite3 *db, Table *p){
   VTable **ppVTab;
@@ -166809,7 +166872,8 @@ SQLITE_PRIVATE void sqlite3VtabDisconnect(sqlite3 *db, Table *p){
     if( (*ppVTab)->db==db  ){
       VTable *pVTab = *ppVTab;
       *ppVTab = pVTab->pNext;
-      sqlite3VtabUnlock(pVTab);
+      pVTab->pNext = db->pDisconnect;
+      db->pDisconnect = pVTab;
       break;
     }
   }
@@ -167263,6 +167327,11 @@ SQLITE_PRIVATE int sqlite3VtabCallConnect(Parse *pParse, Table *pTab){
 static int growVTrans(sqlite3 *db){
   const int ARRAY_INCR = 5;
 
+  if( sqlite3FaultSim(901) ){  /* Simulate an OOM */
+    sqlite3OomFault(db);
+    return SQLITE_NOMEM_BKPT;
+  }
+
   /* Grow the sqlite3.aVTrans array if required */
   if( (db->nVTrans%ARRAY_INCR)==0 ){
     VTable **aVTrans;
@@ -167609,17 +167678,24 @@ SQLITE_PRIVATE int sqlite3VtabBegin(sqlite3 *db, VTable *pVTab){
     }
 
     /* Invoke the xBegin method. If successful, add the vtab to the
-    ** sqlite3.aVTrans[] array. */
-    rc = growVTrans(db);
+    ** sqlite3.aVTrans[] array.  Grow that array only after xBegin
+    ** returns, since xBegin might run SQL that ends the transaction
+    ** and frees the array. */
+    pVTab->pVtab->nRef++;  /* Do not let xBegin drop the table */
+    rc = pModule->xBegin(pVTab->pVtab);
+    pVTab->pVtab->nRef--;
     if( rc==SQLITE_OK ){
-      rc = pModule->xBegin(pVTab->pVtab);
-      if( rc==SQLITE_OK ){
-        int iSvpt = db->nStatement + db->nSavepoint;
-        addToVTrans(db, pVTab);
-        if( iSvpt && pModule->xSavepoint ){
-          pVTab->iSavepoint = iSvpt;
-          rc = pModule->xSavepoint(pVTab->pVtab, iSvpt-1);
-        }
+      int iSvpt;
+      rc = growVTrans(db);
+      if( rc!=SQLITE_OK ){
+        if( pModule->xRollback ) pModule->xRollback(pVTab->pVtab);
+        return rc;
+      }
+      iSvpt = db->nStatement + db->nSavepoint;
+      addToVTrans(db, pVTab);
+      if( iSvpt && pModule->xSavepoint ){
+        pVTab->iSavepoint = iSvpt;
+        rc = pModule->xSavepoint(pVTab->pVtab, iSvpt-1);
       }
     }
   }
@@ -194126,6 +194202,10 @@ static void disconnectAllVtab(sqlite3 *db){
       }
     }
   }
+  /* Call xDisconnect only now, after the walk, since it might change the
+  ** schema.  Do it before the eponymous tables are disconnected below,
+  ** since the xDisconnect SQL might use those tables. */
+  sqlite3VtabUnlockList(db);
   for(p=sqliteHashFirst(&db->aModule); p; p=sqliteHashNext(p)){
     Module *pMod = (Module *)sqliteHashData(p);
     if( pMod->pEpoTab ){
@@ -194420,6 +194500,10 @@ SQLITE_PRIVATE void sqlite3RollbackAll(sqlite3 *db, int tripCode){
   if( schemaChange ){
     sqlite3ExpirePreparedStatements(db, 0);
     sqlite3ResetAllSchemasOfConnection(db);
+  }else if( db->nVdbeExec>1 ){
+    /* Outer statements that are still running must not continue to
+    ** write using the transaction that was just rolled back. */
+    sqlite3ExpireRunningStatements(db);
   }
   sqlite3BtreeLeaveAll(db);
 
@@ -253277,6 +253361,18 @@ static int sqlite3Fts5ConfigParse(
     }
   }
 
+  /* A content_rowid=... option is only allowed for tables that do not
+  ** store their own content in the %_content table.  */
+  if( rc==SQLITE_OK && pRet->zContentRowid && (
+        pRet->eContent==FTS5_CONTENT_NORMAL
+     || pRet->eContent==FTS5_CONTENT_UNINDEXED
+  )){
+    *pzErr = sqlite3_mprintf(
+        "content_rowid=... requires an external content table"
+    );
+    rc = SQLITE_ERROR;
+  }
+
   if( rc==SQLITE_OK && pRet->zContentRowid==0 ){
     pRet->zContentRowid = sqlite3Fts5Strndup(&rc, "rowid", -1);
   }
@@ -271219,7 +271315,7 @@ static void fts5SourceIdFunc(
 ){
   assert( nArg==0 );
   UNUSED_PARAM2(nArg, apUnused);
-  sqlite3_result_text(pCtx, "fts5: 2026-12-11 14:23:59 e6a7018e32f5e4e9d47e0e2fe20d1dae60d2bd57bb01cb19dab76e7dbec15cb3", -1, SQLITE_TRANSIENT);
+  sqlite3_result_text(pCtx, "fts5: 2026-12-13 22:28:34 8b89c6bb096739963f49d7d21480604c2fe16ff5d7dd936bb052e3cebf605b00", -1, SQLITE_TRANSIENT);
 }
 
 /*
