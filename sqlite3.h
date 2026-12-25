@@ -148,10 +148,10 @@ extern "C" {
 */
 #define SQLITE_VERSION        "3.56.0"
 #define SQLITE_VERSION_NUMBER 3056000
-#define SQLITE_SOURCE_ID      "2026-12-18 15:37:27 72c47a9d7546b119e1a7f0f1968f065808f70844a062c0b997f-experimental"
+#define SQLITE_SOURCE_ID      "2026-12-25 12:16:53 a2fd5c54594b009f857200e6fb41e4d5e4823df7efeceadcd56-experimental"
 #define SQLITE_SCM_BRANCH     "unknown"
 #define SQLITE_SCM_TAGS       "unknown"
-#define SQLITE_SCM_DATETIME   "2026-12-18T15:37:27.289Z"
+#define SQLITE_SCM_DATETIME   "2026-12-25T12:16:53.397Z"
 
 /*
 ** CAPI3REF: Run-Time Library Version Numbers
@@ -4489,6 +4489,9 @@ SQLITE_API int sqlite3_limit(sqlite3*, int id, int newVal);
 ** nested joins of CTEs.  The limit is an absolute upper bound, and
 ** SQLite may refuse to compile a statement if the number of CTEs simply
 ** approaches this limit.  Set this limit to 0 to disable the restriction.
+** The default value for this limit is set by the [SQLITE_DEFAULT_CTES]
+** compile-time option, and the limit can be raised up to the value of
+** the SQLITE_MAX_CTES compile-time option.
 ** </dd>)^
 **
 ** [[SQLITE_LIMIT_RECURSION]] ^(<dt>SQLITE_LIMIT_RECURSION</dt>
@@ -8902,7 +8905,8 @@ SQLITE_API int sqlite3_test_control(int op, ...);
 #define SQLITE_TESTCTRL_ATOF                    34
 #define SQLITE_TESTCTRL_EXPIRE_STMTS            35
 #define SQLITE_TESTCTRL_FP_DIGITS               36
-#define SQLITE_TESTCTRL_LAST                    36  /* Largest TESTCTRL */
+#define SQLITE_TESTCTRL_MXHASH                  37
+#define SQLITE_TESTCTRL_LAST                    37  /* Largest TESTCTRL */
 
 /*
 ** CAPI3REF: SQL Keyword Checking

@@ -145,14 +145,6 @@ typedef unsigned short int u16;
 # define _LARGEFILE_SOURCE 1
 #endif
 
-#if defined(SQLITE_SHELL_FIDDLE) && !defined(_POSIX_SOURCE)
-/*
-** emcc requires _POSIX_SOURCE (or one of several similar defines)
-** to expose strdup().
-*/
-# define _POSIX_SOURCE
-#endif
-
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -168,16 +160,40 @@ typedef unsigned char u8;
 #include <stdarg.h>
 #ifndef _WIN32
 # include <sys/time.h>
-# include <sys/ioctl.h>
+# ifndef SQLITE_SHELL_FIDDLE
+#  include <sys/ioctl.h>
+# endif
 #endif
 
-#if !defined(_WIN32) && !defined(WIN32)
+#if defined(SQLITE_SHELL_FIDDLE)
+/*
+** Fiddle is built with the minimal C library in ext/wasm/libc.  It has
+** no environment variables, terminal, filesystem, or subprocesses, so
+** replace the functions which need those with no-ops or failures.
+*/
+# include <unistd.h>
+# undef SQLITE_NOHAVE_SYSTEM
+# define SQLITE_NOHAVE_SYSTEM 1
+# undef SQLITE_OMIT_POPEN
+# define SQLITE_OMIT_POPEN 1
+# define GETPID() 0
+# define getenv(X) ((char*)0)
+# define setenv(X,Y,Z)
+# define unsetenv(X)
+# define access(X,Y) (-1)
+# define atexit(X)
+# define isatty(X) 0
+# define gethostname(X,Y) (-1)
+# define setvbuf(A,B,C,D)
+#elif !defined(_WIN32) && !defined(WIN32)
 # include <signal.h>
 # if !defined(__RTP__) && !defined(_WRS_KERNEL) && !defined(SQLITE_WASI)
 #  include <pwd.h>
 # endif
 #endif
-#if (!defined(_WIN32) && !defined(WIN32)) || defined(__MINGW32__)
+#if defined(SQLITE_SHELL_FIDDLE)
+/* No other headers are needed.  See above. */
+#elif (!defined(_WIN32) && !defined(WIN32)) || defined(__MINGW32__)
 # include <unistd.h>
 # include <dirent.h>
 # define GETPID getpid
@@ -263,7 +279,7 @@ static int shellCmdLineEdit = SHELL_CMDLINE_EDIT_AVAILABLE;
 #  endif
 #  undef pclose
 #  define pclose _pclose
-#else
+#elif !defined(SQLITE_SHELL_FIDDLE)
  /* Make sure isatty() has a prototype. */
  extern int isatty(int);
 
@@ -26317,6 +26333,7 @@ static const char *qrfQuoteNames[] =
 #define SHFLG_DumpNoSys      0x00000200 /* .dump omits system tables */
 #define SHFLG_TestingMode    0x00000400 /* allow unsafe testing features */
 #define SHFLG_Verbose        0x00000800 /* The -v option is used */
+#define SHFLG_SchemaUnsafe   0x00001000 /* Schema lines may start with "." */
 
 /*
 ** Macros for testing and setting shellFlgs
@@ -26352,10 +26369,9 @@ static const char *qrfQuoteNames[] =
 #define MODE_Table    19  /* MySQL-style table formatting */
 #define MODE_Tabs     20  /* Tab-separated values */
 #define MODE_Tcl      21  /* Space-separated list of TCL strings */
-#define MODE_Test     22  /* list -colsep , -quote on  <-- for testing */
-#define MODE_Www      23  /* Full web-page output */
+#define MODE_Www      22  /* Full web-page output */
 
-#define MODE_BUILTIN  23  /* Maximum built-in mode */
+#define MODE_BUILTIN  22  /* Maximum built-in mode */
 #define MODE_BATCH    50  /* Default mode for batch processing */
 #define MODE_TTY      51  /* Default mode for interactive processing */
 #define MODE_USER     75  /* First user-defined mode */
@@ -26669,7 +26685,10 @@ static int strlen30(const char *z){
 ** Otherwise return 0.
 */
 static FILE * openChrSource(const char *zFile){
-#if defined(_WIN32) || defined(WIN32)
+#if defined(SQLITE_SHELL_FIDDLE)
+  (void)zFile;
+  return 0;
+#elif defined(_WIN32) || defined(WIN32)
   struct __stat64 x = {0};
 # define STAT_CHR_SRC(mode) ((mode & (_S_IFCHR|_S_IFIFO|_S_IFREG))!=0)
   /* On Windows, open first, then check the stream nature. This order
@@ -27051,12 +27070,59 @@ static int firstStatementLen(char *z, int *pbComplete){
 }
 
 /*
+** Insert a single space at the start of every line of the text in pOut
+** that would otherwise begin with ".".
+**
+** Schema text output by .dump or .schema might be read back by a
+** different version of the CLI that has a different idea of where an
+** SQL statement ends.  If such a reader thinks a statement has ended
+** just before a line that begins with ".", it runs that line as a
+** dot-command.  Older readers only recognize a dot-command when the "."
+** is the first character of the line, so the extra space prevents this.
+**
+** The extra space does not change the meaning of the SQL unless the
+** newline is inside a string literal or quoted identifier, which is
+** rare in a real schema.  The --unsafe option to .dump, .schema, and
+** .fullschema sets SHFLG_SchemaUnsafe, which disables this routine, for
+** those rare cases.
+**
+** pCtx is the context of an SQL function whose user data is the
+** ShellState.
+*/
+static void noDotAtLineStart(sqlite3_context *pCtx, sqlite3_str *pOut){
+  ShellState *p = (ShellState*)sqlite3_user_data(pCtx);
+  char *z = sqlite3_str_value(pOut);
+  char *zCopy;
+  char *zStart;
+  char *zDot;
+  if( ShellHasFlag(p, SHFLG_SchemaUnsafe) ) return;
+  if( z==0 || strstr(z, "\n.")==0 ) return;
+  zCopy = sqlite3_mprintf("%s", z);
+  shell_check_oom(zCopy);
+  sqlite3_str_reset(pOut);
+  zStart = zCopy;
+  while( (zDot = strstr(zStart, "\n."))!=0 ){
+    sqlite3_str_append(pOut, zStart, (int)(zDot+1-zStart));
+    sqlite3_str_appendchar(pOut, 1, ' ');
+    zStart = zDot+1;
+  }
+  sqlite3_str_appendall(pOut, zStart);
+  sqlite3_free(zCopy);
+}
+
+/*
 ** Truncate the SQL text held in pOut so that it contains at most one
 ** SQL statement.  See firstStatementLen().  If bSemi is false and the
 ** statement was cut off at a ";" then the ";" is also removed, on the
 ** assumption that the caller will add its own statement terminator.
+** Also make sure that no line of the result begins with ".".
+** pCtx is the context of the calling SQL function.
 */
-static void truncateToOneStatement(sqlite3_str *pOut, int bSemi){
+static void truncateToOneStatement(
+  sqlite3_context *pCtx,  /* Context of the calling SQL function */
+  sqlite3_str *pOut,      /* SQL text to be truncated */
+  int bSemi               /* True to keep the final ";" */
+){
   char *z = sqlite3_str_value(pOut);
   int bComplete;
   int n;
@@ -27064,6 +27130,7 @@ static void truncateToOneStatement(sqlite3_str *pOut, int bSemi){
   n = firstStatementLen(z, &bComplete);
   if( bComplete && !bSemi ) n--;
   if( n<sqlite3_str_length(pOut) ) sqlite3_str_truncate(pOut, n);
+  noDotAtLineStart(pCtx, pOut);
 }
 
 /*
@@ -27108,7 +27175,7 @@ static void shell_complete_sql(
   pOut = sqlite3_str_new(sqlite3_context_db_handle(pCtx));
   if( (flags & 0x08)!=0 ){
     sqlite3_str_appendall(pOut, zSql);
-    truncateToOneStatement(pOut, (flags & 0x01)!=0);
+    truncateToOneStatement(pCtx, pOut, (flags & 0x01)!=0);
     zSql = sqlite3_str_value(pOut);
     if( flags & 0x02 ){
       sqlite3_str *pCompletion = sqlite3_str_new(sqlite3_context_db_handle(pCtx));
@@ -27329,8 +27396,10 @@ static char *expand_prompt(
           char zBuf[200];
           zBuf[0] = 0;
           time(&now);
+#ifndef SQLITE_SHELL_FIDDLE
           strftime(zBuf, sizeof(zBuf)-1, sqlite3_str_value(pOut)+iDate, 
                    localtime(&now));
+#endif
           zBuf[199] = 0;
           sqlite3_str_truncate(pOut, iDate);
           sqlite3_str_appendall(pOut, zBuf);
@@ -27788,6 +27857,7 @@ capable_finished:
 }
 
 
+#ifndef SQLITE_SHELL_FIDDLE
 /*
 ** SQL function:  strtod(X)
 **
@@ -27839,6 +27909,7 @@ static void shellDtostr(
   snprintf(z, sizeof(z)-1, "%#+.*e", n, r);
   sqlite3_result_text(pCtx, z, -1, SQLITE_TRANSIENT);
 }
+#endif /* SQLITE_SHELL_FIDDLE */
 
 /*
 ** SQL function:  shell_add_schema(S,X,N)
@@ -27899,7 +27970,7 @@ static void shellAddSchemaName(
         }else{
           sqlite3_str_appendall(pOut, zIn);
         }
-        truncateToOneStatement(pOut, 1);
+        truncateToOneStatement(pCtx, pOut, 1);
         appendCompletion(pOut, sqlite3_str_value(pOut), 1);
         if( zName
          && aPrefix[i][0]=='V'
@@ -27912,6 +27983,17 @@ static void shellAddSchemaName(
         return;
       }
     }
+  }
+  if( zIn!=0 ){
+    /* Text that matches none of the prefixes above, such as lower-case
+    ** "create trigger" from a corrupt schema, is still cut down to a
+    ** single statement, so that it cannot carry a dot-command. */
+    sqlite3_str *pOut = sqlite3_str_new(db);
+    sqlite3_str_appendall(pOut, zIn);
+    truncateToOneStatement(pCtx, pOut, 1);
+    appendCompletion(pOut, sqlite3_str_value(pOut), 1);
+    sqlite3_result_str(pCtx, pOut, SQLITE_FINISH);
+    return;
   }
   sqlite3_result_value(pCtx, apVal[0]);
 }
@@ -27988,9 +28070,11 @@ static void shellExpandPrompt(
 /************************* BEGIN PERFORMANCE TIMER *****************************/
 #if !defined(_WIN32) && !defined(WIN32) && !defined(__minux)
 #include <sys/time.h>
-#include <sys/resource.h>
+#ifndef SQLITE_SHELL_FIDDLE
+# include <sys/resource.h>
+#endif
 /* VxWorks does not support getrusage() as far as we can determine */
-#if defined(_WRS_KERNEL) || defined(__RTP__)
+#if defined(_WRS_KERNEL) || defined(__RTP__) || defined(SQLITE_SHELL_FIDDLE)
 struct rusage {
   struct timeval ru_utime; /* user CPU time used */
   struct timeval ru_stime; /* system CPU time used */
@@ -28283,12 +28367,20 @@ static int modeSetLimit(ShellState *p, const char *zArg){
     p->mode.spec.nCharLimit = 0;
     p->mode.spec.nTitleLimit = 0;
   }else{
-    int L, C, T = 0;
-    int nNum = sscanf(zArg, "%d,%d,%d", &L, &C, &T);
-    if( nNum<2 || L<0 || C<0 || T<0) return 1;
-    p->mode.spec.nLineLimit = modeClamp16(L);
-    p->mode.spec.nCharLimit = C;
-    if( nNum==3 ) p->mode.spec.nTitleLimit = modeClamp16(T);
+    int a[3] = {0, 0, 0};    /* Line, character, and title limits */
+    int nNum = 0;            /* Number of entries of a[] found in zArg */
+    while( nNum<3 ){
+      char *zEnd = 0;
+      a[nNum] = (int)strtol(zArg, &zEnd, 10);
+      if( zEnd==zArg ) break;
+      nNum++;
+      if( zEnd[0]!=',' ) break;
+      zArg = zEnd+1;
+    }
+    if( nNum<2 || a[0]<0 || a[1]<0 || a[2]<0 ) return 1;
+    p->mode.spec.nLineLimit = modeClamp16(a[0]);
+    p->mode.spec.nCharLimit = a[1];
+    if( nNum==3 ) p->mode.spec.nTitleLimit = modeClamp16(a[2]);
   }
   return 0;
 }
@@ -28381,6 +28473,7 @@ static void modeDefault(ShellState *p){
 */
 static int modeFind(ShellState *p, const char *zName){
   int i;
+  assert( ArraySize(aModeInfo)==MODE_BUILTIN+1 );
   for(i=0; i<ArraySize(aModeInfo); i++){
     if( cli_strcmp(aModeInfo[i].zName,zName)==0 ) return i;
   }
@@ -29200,6 +29293,8 @@ static void shellFormatSchema(
   }
   sqlite3_str_appendall(pOut, z);
   sqlite3_free(z);
+  /* Collapsing white space above might have undone noDotAtLineStart() */
+  noDotAtLineStart(pCtx, pOut);
   sqlite3_result_text(pCtx, sqlite3_str_finish(pOut), -1, sqlite3_free);
 }
 
@@ -30563,6 +30658,7 @@ static const char *(azHelp[]) = {
   "     --data-only            Output only INSERT statements",
   "     --nosys                Omit system tables (ex: \"sqlite_stat1\")",
   "     --preserve-rowids      Include ROWID values in the output",
+  "     --unsafe               Allow schema lines that begin with \".\"",
   "   OBJECTS is a LIKE pattern for tables, indexes, triggers or views to dump",
   "   Additional LIKE patterns can be given in subsequent arguments",
   ".echo on|off             Turn command echo on or off",
@@ -30590,7 +30686,10 @@ static const char *(azHelp[]) = {
   ".filectrl CMD ...        Run various sqlite3_file_control() operations",
   "   --schema SCHEMA         Use SCHEMA instead of \"main\"",
   "   --help                  Show CMD details",
-  ".fullschema ?--indent?   Show schema and the content of sqlite_stat tables",
+  ".fullschema ?OPTIONS?    Show schema and the content of sqlite_stat tables",
+  "   Options:",
+  "      --indent             Try to pretty-print the schema",
+  "      --unsafe             Allow schema lines that begin with \".\"",
   ".headers on|off          Turn display of headers on or off",
   ".help ?-all? ?PATTERN?   Show help text for PATTERN",
   ".if EXPR                 Process subsubsquent lines if EXPR is true",
@@ -30702,6 +30801,7 @@ static const char *(azHelp[]) = {
   "   Options:",
   "      --indent             Try to pretty-print the schema",
   "      --nosys              Omit objects whose names start with \"sqlite_\"",
+  "      --unsafe             Allow schema lines that begin with \".\"",
   ",selftest ?OPTIONS?      Run tests defined in the SELFTEST table",
   "    Options:",
   "       --init               Create a new SELFTEST table",
@@ -31379,6 +31479,10 @@ static int session_filter(void *pCtx, const char *zTab){
 ** number if the file does not exist.
 */
 static sqlite3_int64 fileSize(const char *zFile){
+#ifdef SQLITE_SHELL_FIDDLE
+  (void)zFile;
+  return -1;
+#else
 #if defined(_WIN32) || defined(WIN32)
   struct _stat64 x;
   if( _stat64(zFile, &x)!=0 ) return -1;
@@ -31387,6 +31491,7 @@ static sqlite3_int64 fileSize(const char *zFile){
   struct stat x;
   if( stat(zFile, &x)!=0 ) return -1;
   return (sqlite3_int64)x.st_size;
+#endif
 #endif
 }
 
@@ -31535,7 +31640,7 @@ static int isDotCommandArg(const char *z){
   return 0;
 }
 
-#ifndef SQLITE_OMIT_DESERIALIZE
+#if !defined(SQLITE_OMIT_DESERIALIZE) && !defined(SQLITE_SHELL_FIDDLE)
 /*
 ** Reconstruct an in-memory database using the output from the "dbtotxt"
 ** program.  Read content from the file in p->aAuxDb[].zDbFilename.
@@ -31872,13 +31977,15 @@ static void open_db(ShellState *p, int openFlags){
 
     sqlite3_create_function(p->db, "capable", 1, SQLITE_UTF8, p,
                             shellCapable, 0, 0);
+#ifndef SQLITE_SHELL_FIDDLE
     sqlite3_create_function(p->db, "strtod", 1, SQLITE_UTF8, 0,
                             shellStrtod, 0, 0);
     sqlite3_create_function(p->db, "dtostr", 1, SQLITE_UTF8, 0,
                             shellDtostr, 0, 0);
     sqlite3_create_function(p->db, "dtostr", 2, SQLITE_UTF8, 0,
                             shellDtostr, 0, 0);
-    sqlite3_create_function(p->db, "shell_add_schema", 3, SQLITE_UTF8, 0,
+#endif
+    sqlite3_create_function(p->db, "shell_add_schema", 3, SQLITE_UTF8, p,
                             shellAddSchemaName, 0, 0);
     sqlite3_create_function(p->db, "shell_module_schema", 1, SQLITE_UTF8, p,
                             shellModuleSchema, 0, 0);
@@ -31917,7 +32024,7 @@ static void open_db(ShellState *p, int openFlags){
       sqlite3_exec(p->db, zSql, 0, 0, 0);
       sqlite3_free(zSql);
     }
-#ifndef SQLITE_OMIT_DESERIALIZE
+#if !defined(SQLITE_OMIT_DESERIALIZE) && !defined(SQLITE_SHELL_FIDDLE)
     else
     if( p->openMode==SHELL_OPEN_DESERIALIZE || p->openMode==SHELL_OPEN_HEXDB ){
       int rc;
@@ -37403,6 +37510,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
     char *zSql;
     int i;
     int savedShellFlags = p->shellFlgs;
+    int bUnsafe = 0;
     Mode saved_mode;
     ShellClearFlag(p,
        SHFLG_PreserveRowid|SHFLG_DumpDataOnly|SHFLG_DumpNoSys);
@@ -37427,6 +37535,9 @@ static int do_meta_command(const char *zLine, ShellState *p){
         }else
         if( cli_strcmp(z,"nosys")==0 ){
           ShellSetFlag(p, SHFLG_DumpNoSys);
+        }else
+        if( cli_strcmp(z,"unsafe")==0 ){
+          bUnsafe = 1;
         }else
         {
           dotCmdError(p, i, "unknown option", 0);
@@ -37470,6 +37581,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
     }
     p->writableSchema = 0;
     p->mode.spec.bTitles = QRF_No;
+    if( bUnsafe ) ShellSetFlag(p, SHFLG_SchemaUnsafe);
     /* Set writable_schema=ON since doing so forces SQLite to initialize
     ** as much of the schema as it can even if the sqlite_schema table is
     ** corrupt. */
@@ -37729,15 +37841,19 @@ static int do_meta_command(const char *zLine, ShellState *p){
     int doStats = 0;
     int hasStat[5];
     int bIndent = 0;
+    int bUnsafe = 0;
+    int ii;
     char *zSql;
-    if( nArg==2 && optionMatch(azArg[1], "indent") ){
-      nArg = 1;
-      bIndent = 1;
-    }
-    if( nArg!=1 ){
-      eputz("Usage: .fullschema ?--indent?\n");
-      rc = 1;
-      goto meta_command_exit;
+    for(ii=1; ii<nArg; ii++){
+      if( optionMatch(azArg[ii], "indent") ){
+        bIndent = 1;
+      }else if( optionMatch(azArg[ii], "unsafe") ){
+        bUnsafe = 1;
+      }else{
+        eputz("Usage: .fullschema ?--indent? ?--unsafe?\n");
+        rc = 1;
+        goto meta_command_exit;
+      }
     }
     open_db(p, 0);
     zSql = sqlite3_mprintf(
@@ -37754,7 +37870,9 @@ static int do_meta_command(const char *zLine, ShellState *p){
     data.mode.spec.eText = QRF_TEXT_Plain;
     data.mode.spec.nCharLimit = 0;
     data.mode.spec.zRowSep = ";\n";
+    if( bUnsafe ) ShellSetFlag(p, SHFLG_SchemaUnsafe);
     rc = shell_exec(&data,zSql,0);
+    ShellClearFlag(p, SHFLG_SchemaUnsafe);
     sqlite3_free(zSql);
     if( rc==SQLITE_OK ){
       sqlite3_stmt *pStmt;
@@ -38213,7 +38331,10 @@ static int do_meta_command(const char *zLine, ShellState *p){
     int openMode = SHELL_OPEN_UNSPEC;
     int openFlags = SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE;
 
+#ifndef SQLITE_SHELL_FIDDLE
+    /* Fiddle's databases are sandboxed, so they may be writable. */
     if( p->bSafeMode ) openFlags = SQLITE_OPEN_READONLY;
+#endif
 
     /* Check for command-line arguments */
     for(iName=1; iName<nArg; iName++){
@@ -38476,7 +38597,12 @@ static int do_meta_command(const char *zLine, ShellState *p){
             goto meta_command_exit;
           }
           i++;
+#ifdef SQLITE_SHELL_FIDDLE
+          /* Fiddle has no atof(), so it supports only whole seconds. */
+          p->tmProgress = (double)integerValue(azArg[i]);
+#else
           p->tmProgress = atof(azArg[i]);
+#endif
           if( p->tmProgress>0.0 ){
             p->flgProgress = SHELL_PROGRESS_QUIET|SHELL_PROGRESS_TMOUT;
             if( nn==0 ) nn = 100;
@@ -38743,6 +38869,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
     int bDebug = 0;
     int bNoSystemTabs = 0;
     int bIndent = 0;
+    int bUnsafe = 0;
     int ii;
     sqlite3_str *pSql;
     sqlite3_stmt *pStmt = 0;
@@ -38761,6 +38888,8 @@ static int do_meta_command(const char *zLine, ShellState *p){
         bDebug = 1;
       }else if( optionMatch(azArg[ii],"nosys") ){
         bNoSystemTabs = 1;
+      }else if( optionMatch(azArg[ii],"unsafe") ){
+        bUnsafe = 1;
       }else if( azArg[ii][0]=='-' ){
         cli_printf(stderr,"Unknown option: \"%s\"\n", azArg[ii]);
         rc = 1;
@@ -38853,7 +38982,9 @@ static int do_meta_command(const char *zLine, ShellState *p){
     if( bDebug ){
       cli_printf(p->out, "SQL: %s;\n", sqlite3_str_value(pSql));
     }else{
+      if( bUnsafe ) ShellSetFlag(p, SHFLG_SchemaUnsafe);
       rc = shell_exec(&data, sqlite3_str_value(pSql), &zErrMsg);
+      ShellClearFlag(p, SHFLG_SchemaUnsafe);
     }
     sqlite3_str_free(pSql);
 
@@ -39609,6 +39740,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
     {"internal_functions", SQLITE_TESTCTRL_INTERNAL_FUNCTIONS,0,""          },
     {"json_selfcheck",     SQLITE_TESTCTRL_JSON_SELFCHECK ,0,"BOOLEAN"      },
     {"localtime_fault",    SQLITE_TESTCTRL_LOCALTIME_FAULT,0,"BOOLEAN"      },
+    {"mxhash",             SQLITE_TESTCTRL_MXHASH,1,"MAX"                   },
     {"never_corrupt",      SQLITE_TESTCTRL_NEVER_CORRUPT,1, "BOOLEAN"       },
     {"optimizations",      SQLITE_TESTCTRL_OPTIMIZATIONS,0,"DISABLE-MASK ..."},
 #ifdef YYCOVERAGE
@@ -39782,7 +39914,8 @@ static int do_meta_command(const char *zLine, ShellState *p){
           }
           break;
 
-        /* sqlite3_test_control(int, uint) */
+        /* sqlite3_test_control(uint) */
+        case SQLITE_TESTCTRL_MXHASH:
         case SQLITE_TESTCTRL_PENDING_BYTE:
           if( nArg==3 ){
             unsigned int opt = (unsigned int)integerValue(azArg[2]);
@@ -40787,7 +40920,8 @@ static char *find_home_dir(int clearFlag){
   if( home_dir ) return home_dir;
 
 #if !defined(_WIN32) && !defined(WIN32) && !defined(_WIN32_WCE) \
-     && !defined(__RTP__) && !defined(_WRS_KERNEL) && !defined(SQLITE_WASI)
+     && !defined(__RTP__) && !defined(_WRS_KERNEL) && !defined(SQLITE_WASI) \
+     && !defined(SQLITE_SHELL_FIDDLE)
   {
     struct passwd *pwent;
     uid_t uid = getuid();
@@ -41041,6 +41175,7 @@ static void verify_uninitialized(void){
   }
 }
 
+#ifndef SQLITE_SHELL_FIDDLE
 /*
 ** Run a copy of this program as a subprocess
 */
@@ -41117,6 +41252,7 @@ static void runShellSubprocess(
   fflush(stdout);
   (*pNErr)++;
 }
+#endif /* SQLITE_SHELL_FIDDLE */
 
 #ifdef _WIN32
 /*
@@ -42163,7 +42299,7 @@ int SQLITE_CDECL main(int argc, char **argv){
 
 
 #ifdef SQLITE_SHELL_FIDDLE
-/* Only for emcc experimentation purposes. */
+/* Only for WASM experimentation purposes. */
 int fiddle_experiment(int a,int b){
   return a + b;
 }
@@ -42189,7 +42325,7 @@ sqlite3_vfs * fiddle_db_vfs(const char *zDbName){
   return pVfs;
 }
 
-/* Only for emcc experimentation purposes. */
+/* Only for WASM experimentation purposes. */
 sqlite3 * fiddle_db_arg(sqlite3 *arg){
     cli_printf(stdout, "fiddle_db_arg(%p)\n", (const void*)arg);
     return arg;
@@ -42282,7 +42418,7 @@ int fiddle_export_db( int (*xCallback)(unsigned const char *zOut, int n) ){
 }
 
 /*
-** Trivial exportable function for emscripten. It processes zSql as if
+** Trivial exportable function for WASM. It processes zSql as if
 ** it were input to the sqlite3 shell and redirects all output to the
 ** wasm binding. fiddle_main() must have been called before this
 ** is called, or results are undefined.
