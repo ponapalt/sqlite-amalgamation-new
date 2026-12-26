@@ -229670,26 +229670,32 @@ static int rtreeDeleteRowid(Rtree *pRtree, sqlite3_int64 iDelete){
 /*
 ** Convert an sqlite3_value into an RtreeValue (presumably a float)
 ** while taking care to round toward negative or positive, respectively.
+**
+** The "volatile" and the memcpy() ahead of the comparison both work around
+** VC6 code generation.  With /O2, VC6 assigns d and f to the same stack slot
+** and compares f against garbage, which rejects valid coordinates.  With /Od,
+** it compares the x87 register that has not been rounded to 32 bits, even if
+** f is volatile, so the adjustment is never made.
 */
 static RtreeValue rtreeValueDown(sqlite3_value *v){
   double d = sqlite3_value_double(v);
-  float f = (float)d;
+  volatile float f = (float)d;  /* volatile: see above */
+  unsigned int x;
+  memcpy(&x, (const void*)&f, 4);
   if( f>d ){
-    unsigned int x;
-    memcpy(&x, &f, 4);
     x = (x & 0x80000000)!=0 ? x+1 : x-1;
-    memcpy(&f, &x, 4);
+    memcpy((void*)&f, &x, 4);
   }
   return f;
 }
 static RtreeValue rtreeValueUp(sqlite3_value *v){
   double d = sqlite3_value_double(v);
-  float f = (float)d;
+  volatile float f = (float)d;  /* volatile: see above */
+  unsigned int x;
+  memcpy(&x, (const void*)&f, 4);
   if( f<d ){
-    unsigned int x;
-    memcpy(&x, &f, 4);
     x = (x & 0x80000000)!=0 ? x-1 : x+1;
-    memcpy(&f, &x, 4);
+    memcpy((void*)&f, &x, 4);
   }
   return f;
 }
