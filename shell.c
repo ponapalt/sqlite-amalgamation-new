@@ -2250,9 +2250,23 @@ static void qrfRenderValue(Qrf *p, sqlite3_str *pOut, int iCol){
           break;
         }
         default: {
-          if( p->spec.eBlob==QRF_BLOB_Auto && p->spec.eStyle==QRF_STYLE_Html ){
-            const char *zTxt = (const char*)sqlite3_column_text(p->pStmt,iCol);
-            qrfEncodeText(p, pOut, zTxt);
+          if( p->spec.eText==QRF_TEXT_Sql
+           || p->spec.eText==QRF_TEXT_Json
+           || p->spec.eText==QRF_TEXT_Tcl
+           || (p->spec.eBlob==QRF_BLOB_Auto && p->spec.eStyle==QRF_STYLE_Html)
+          ){
+            /* Quote the BLOB like text.  Do not use sqlite3_column_text()
+            ** because that would read the BLOB as UTF16 if the database
+            ** encoding is UTF16. */
+            const char *zBlob = sqlite3_column_blob(p->pStmt,iCol);
+            int nBlob = sqlite3_column_bytes(p->pStmt,iCol);
+            char *zTxt = sqlite3_mprintf("%.*s", nBlob, zBlob);
+            if( zTxt==0 ){
+              qrfOom(p);
+            }else{
+              qrfEncodeText(p, pOut, zTxt);
+              sqlite3_free(zTxt);
+            }
           }else if( p->spec.eText==QRF_TEXT_Csv ){
             /* Unquoted CSV output of a BLOB cannot always be read back */
             const unsigned char *a = sqlite3_column_blob(p->pStmt,iCol);
@@ -7254,8 +7268,9 @@ int sqlite3_decimal_init(
 **
 ** This SQLite3 extension creates a function, base64(x), which
 ** either: converts text x containing base64 to a returned blob;
-** or converts a blob x to returned text containing base64. An
-** error will be thrown for other input argument types.
+** or converts a blob x to returned text containing base64. If x
+** is NULL then NULL is returned. An error will be thrown for other
+** input argument types.
 **
 ** This code relies on UTF-8 encoding only with respect to the
 ** meaning of the first 128 (7-bit) codes matching that of USASCII.
@@ -7320,7 +7335,7 @@ static const char b64Numerals[64+1]
 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 #define BX_DV_PROTO(c) \
-  ((((u8)(c))<0x80)? (u8)(b64DigitValues[(u8)(c)]) : 0x80)
+  ((((u8)(c))<0x80)? (u8)(b64DigitValues[(u8)(c)]) : ND)
 #define IS_BX_DIGIT(bdp) (((u8)(bdp))<0x80)
 #define IS_BX_WS(bdp) ((bdp)==WS)
 #define IS_BX_PAD(bdp) ((bdp)==PC)
@@ -7496,6 +7511,9 @@ static void base64(sqlite3_context *context, int na, sqlite3_value *av[]){
     nb = (int)(fromBase64(cBuf, nc, bBuf) - bBuf);
     sqlite3_result_blob(context, bBuf, nb, sqlite3_free);
     break;
+  case SQLITE_NULL:
+    sqlite3_result_null(context);
+    break;
   default:
     sqlite3_result_error(context, "base64 accepts only blob or text", -1);
     return;
@@ -7593,7 +7611,8 @@ static int sqlite3_base64_init
 **
 ** The SQLite3 extension creates a function, base85(x), which will
 ** either convert text base85 to a blob or a blob to text base85
-** and return the result (or throw an error for other types.)
+** and return the result. If x is NULL then NULL is returned. An
+** error will be thrown for other input argument types.
 ** Unless built with OMIT_BASE85_CHECKER defined, it also creates a
 ** function, is_base85(t), which returns 1 iff the text t contains
 ** nothing other than base85 numerals and whitespace, or 0 otherwise.
@@ -7790,8 +7809,9 @@ static u8* fromBase85( char *pIn, int ncIn, u8 *pOut ){
 /* Say whether input char sequence is all (base85 and/or whitespace).*/
 static int allBase85( char *p, int len ){
   char c;
-  while( len-- > 0 && (c = *p++) != 0 ){
-    if( !IS_B85(c) && !isspace(c) ) return 0;
+  while( len-- > 0 ){
+    c = *p++;
+    if( !IS_B85(c) && !isspace((u8)c) ) return 0;
   }
   return 1;
 }
@@ -7872,6 +7892,9 @@ static void base85(sqlite3_context *context, int na, sqlite3_value *av[]){
     if( !bBuf ) goto memFail;
     nb = (int)(fromBase85(cBuf, nc, bBuf) - bBuf);
     sqlite3_result_blob(context, bBuf, nb, sqlite3_free);
+    break;
+  case SQLITE_NULL:
+    sqlite3_result_null(context);
     break;
   default:
     sqlite3_result_error(context, "base85 accepts only blob or text.", -1);
@@ -8634,6 +8657,7 @@ struct ReCompiled {
   unsigned nAlloc;            /* Slots allocated for aOp[] and aArg[] */
   unsigned mxAlloc;           /* Complexity limit */
   unsigned nDepth;            /* Current nesting depth of "(...)" */
+  int noCase;                 /* True for caseless comparisons */
 };
 
 /* Maximum nesting depth of "(...)" in a pattern.  This bounds the
@@ -8680,10 +8704,16 @@ static unsigned re_next_char(ReInput *p){
   }
   return c;
 }
-static unsigned re_next_char_nocase(ReInput *p){
-  unsigned c = re_next_char(p);
+
+/* Convert an ASCII upper-case letter to lower case.  Return any other
+** character unchanged.
+*/
+static unsigned re_fold(unsigned c){
   if( c>='A' && c<='Z' ) c += 'a' - 'A';
   return c;
+}
+static unsigned re_next_char_nocase(ReInput *p){
+  return re_fold(re_next_char(p));
 }
 
 /* Return true if c is a perl "word" character:  [A-Za-z0-9_] */
@@ -8893,6 +8923,29 @@ static int re_insert(ReCompiled *p, int iBefore, int op, int arg){
 */
 static int re_append(ReCompiled *p, int op, int arg){
   return re_insert(p, p->nState, op, arg);
+}
+
+/* Append the character class range c1-c2 to the RE under construction.
+** The end points must not have been case-folded.
+**
+** The input text is folded to lower case for a caseless match.  So if the
+** range includes upper-case letters, the corresponding lower-case letters
+** must also match.
+*/
+static void re_append_range(ReCompiled *p, unsigned c1, unsigned c2){
+  if( p->noCase ){
+    if( c1>c2 || (c1>='A' && c2<='Z') ){
+      /* Folding c1 and c2 is sufficient if both are upper case.  Also do
+      ** this if the range is backwards, so that [a-Z] matches any letter. */
+      c1 = re_fold(c1);
+      c2 = re_fold(c2);
+    }else if( c1<='Z' && c2>='A' ){
+      re_append(p, RE_OP_CC_RANGE, re_fold(c1<'A' ? 'A' : c1));
+      re_append(p, RE_OP_CC_RANGE, re_fold(c2>'Z' ? 'Z' : c2));
+    }
+  }
+  re_append(p, RE_OP_CC_RANGE, c1);
+  re_append(p, RE_OP_CC_RANGE, c2);
 }
 
 /* Make a copy of N opcodes starting at iStart onto the end of the RE
@@ -9128,19 +9181,22 @@ static const char *re_subcompile_string(ReCompiled *p){
         }else{
           re_append(p, RE_OP_CC_INC, 0);
         }
-        while( (c = p->xNextChar(&p->sIn))!=0 ){
+        while( (c = re_next_char(&p->sIn))!=0 ){
           if( c=='[' && rePeek(p)==':' ){
             return "POSIX character classes not supported";
           }
           if( c=='\\' ) c = re_esc_char(p);
-          if( rePeek(p)=='-' ){
-            re_append(p, RE_OP_CC_RANGE, c);
+          if( rePeek(p)=='-'
+           && p->sIn.i+1<p->sIn.mx
+           && p->sIn.z[p->sIn.i+1]!=']'
+          ){
+            unsigned c1 = c;        /* Start of the range */
             p->sIn.i++;
-            c = p->xNextChar(&p->sIn);
+            c = re_next_char(&p->sIn);
             if( c=='\\' ) c = re_esc_char(p);
-            re_append(p, RE_OP_CC_RANGE, c);
+            re_append_range(p, c1, c);
           }else{
-            re_append(p, RE_OP_CC_VALUE, c);
+            re_append(p, RE_OP_CC_VALUE, p->noCase ? re_fold(c) : c);
           }
           if( rePeek(p)==']' ){ p->sIn.i++; break; }
         }
@@ -9164,7 +9220,7 @@ static const char *re_subcompile_string(ReCompiled *p){
           re_append(p, specialOp, 0);
         }else{
           c = re_esc_char(p);
-          re_append(p, RE_OP_MATCH, c);
+          re_append(p, RE_OP_MATCH, p->noCase ? re_fold(c) : c);
         }
         break;
       }
@@ -9221,6 +9277,7 @@ static const char *re_compile(
     return "out of memory";
   }
   memset(pRe, 0, sizeof(*pRe));
+  pRe->noCase = noCase;
   pRe->xNextChar = noCase ? re_next_char_nocase : re_next_char;
   pRe->mxAlloc = mxRe;
   if( re_resize(pRe, 30) ){
@@ -11602,6 +11659,21 @@ static int fsdirEof(sqlite3_vtab_cursor *cur){
 }
 
 /*
+** Return true if zPath is an absolute pathname.
+*/
+static int fsdirIsAbsolute(const char *zPath){
+#if defined(_WIN32) || defined(WIN32)
+  if( zPath[0]=='\\' ) return 1;
+  if( ((zPath[0]>='a' && zPath[0]<='z') || (zPath[0]>='A' && zPath[0]<='Z'))
+   && zPath[1]==':'
+  ){
+    return 1;
+  }
+#endif
+  return zPath[0]=='/';
+}
+
+/*
 ** xFilter callback.
 **
 ** idxNum bit      Meaning
@@ -11670,7 +11742,7 @@ static int fsdirFilter(
       }
     }
   }
-  if( pCur->zBase ){
+  if( pCur->zBase && !fsdirIsAbsolute(zDir) ){
     pCur->nBase = (int)strlen(pCur->zBase)+1;
     pCur->zPath = sqlite3_mprintf("%s/%s", pCur->zBase, zDir);
   }else{
@@ -11683,6 +11755,15 @@ static int fsdirFilter(
   if( fileLinkStat(pCur->zPath, &pCur->sStat) ){
     fsdirSetErrmsg(pCur, "cannot stat file: %s", pCur->zPath);
     return SQLITE_ERROR;
+  }
+
+  /* Remove "/" characters from the end of the path, so that they are not
+  ** doubled in the names of directory entries. Do this after the call to
+  ** fileLinkStat(), as "link/" refers to the target of a symbolic link.
+  ** Do not change "/" or "C:/".  */
+  i = (int)strlen(pCur->zPath);
+  while( i>pCur->nBase+1 && pCur->zPath[i-1]=='/' && pCur->zPath[i-2]!=':' ){
+    pCur->zPath[--i] = '\0';
   }
 
   return SQLITE_OK;
@@ -27096,10 +27177,11 @@ static void noDotAtLineStart(sqlite3_context *pCtx, sqlite3_str *pOut){
   char *zStart;
   char *zDot;
   if( ShellHasFlag(p, SHFLG_SchemaUnsafe) ) return;
-  if( z==0 || strstr(z, "\n.")==0 ) return;
+  if( z==0 || (strstr(z, "\n.")==0 && z[0]!='.') ) return;
   zCopy = sqlite3_mprintf("%s", z);
   shell_check_oom(zCopy);
   sqlite3_str_reset(pOut);
+  if( zCopy[0]=='.' ) sqlite3_str_append(pOut, " ", 1);
   zStart = zCopy;
   while( (zDot = strstr(zStart, "\n."))!=0 ){
     sqlite3_str_append(pOut, zStart, (int)(zDot+1-zStart));
@@ -29171,6 +29253,32 @@ static int wsToEol(const char *z){
 }
 
 /*
+** If z[] begins with a quoted string, a quoted identifier, or a comment,
+** return the length of that token in bytes.  Return zero if z[] begins
+** with anything else.  An unterminated token extends to the end of z[].
+** The newline at the end of a "--" comment is not included in the length.
+*/
+static int quoteOrCommentLen(const char *z){
+  int i;
+  char cEnd = z[0];
+  if( cEnd=='-' && z[1]=='-' ){
+    for(i=2; z[i] && z[i]!='\n'; i++){}
+    return i;
+  }
+  if( cEnd=='/' && z[1]=='*' ){
+    const char *zEnd = strstr(z+2, "*/");
+    return zEnd ? (int)(zEnd+2-z) : strlen30(z);
+  }
+  if( cEnd=='[' ){
+    cEnd = ']';
+  }else if( cEnd!='"' && cEnd!='\'' && cEnd!='`' ){
+    return 0;
+  }
+  for(i=1; z[i] && z[i]!=cEnd; i++){}
+  return z[i] ? i+1 : i;
+}
+
+/*
 ** SQL Function:  shell_format_schema(SQL,FLAGS)
 **
 ** For use internally and for debugging and testing only.  This function
@@ -29196,8 +29304,9 @@ static void shellFormatSchema(
   sqlite3_str *pOut;  /* Output buffer */
   char *z;            /* Writable copy of zSql */
   int i, j;           /* Loop counters */
+  int n;              /* Size of a quoted token or comment */
+  int nKeep = 0;      /* Do not remove white space before z[nKeep] */
   int nParen = 0;
-  char cEnd = 0;
   char c;
   int nLine = 0;
   int isIndex;
@@ -29232,29 +29341,44 @@ static void shellFormatSchema(
   j = 0;
   for(i=0; IsSpace(z[i]); i++){}
   for(; (c = z[i])!=0; i++){
+    n = quoteOrCommentLen(&z[i]);
+    if( n>0 ){
+      /* Copy quoted text and comments without changes, except for trailing
+      ** white space on a "--" comment.  Keep the newline that ends a "--"
+      ** comment, as otherwise the comment would absorb the next line. */
+      memmove(&z[j], &z[i], n);
+      j += n;
+      i += n-1;
+      if( c=='-' ){
+        while( IsSpace(z[j-1]) ){ j--; }
+        if( z[i+1]=='\n' ){
+          z[j++] = '\n';
+          nKeep = j;
+          i++;
+        }
+      }
+      continue;
+    }
     if( IsSpace(c) ){
       if( z[j-1]=='\r' ) z[j-1] = '\n';
       if( IsSpace(z[j-1]) || z[j-1]=='(' ) continue;
-    }else if( (c=='(' || c==')') && j>0 && IsSpace(z[j-1]) ){
+    }else if( (c=='(' || c==')') && j>nKeep && IsSpace(z[j-1]) ){
       j--;
     }
     z[j++] = c;
   }
-  while( j>0 && IsSpace(z[j-1]) ){ j--; }
+  while( j>nKeep && IsSpace(z[j-1]) ){ j--; }
   z[j] = 0;
   if( strlen30(z)>=79 ){
     for(i=j=0; (c = z[i])!=0; i++){ /* Copy from z[i] back to z[j] */
-      if( c==cEnd ){
-        cEnd = 0;
-      }else if( cEnd!=0){
-        /* No-op */
-      }else if( c=='"' || c=='\'' || c=='`' ){
-        cEnd = c;
-      }else if( c=='[' ){
-        cEnd = ']';
-      }else if( c=='-' && z[i+1]=='-' ){
-        cEnd = '\n';
-      }else if( c=='(' ){
+      n = quoteOrCommentLen(&z[i]);
+      if( n>0 ){
+        memmove(&z[j], &z[i], n);
+        j += n;
+        i += n-1;
+        continue;
+      }
+      if( c=='(' ){
         nParen++;
       }else if( c==')' ){
         nParen--;
@@ -29277,16 +29401,16 @@ static void shellFormatSchema(
         j = 0;
       }
       z[j++] = c;
-      if( nParen==1 && cEnd==0
+      if( nParen==1
        && (c=='(' || c=='\n' || (c==',' && !wsToEol(z+i+1)))
        && !isWhere
       ){
         if( c=='\n' ) j--;
         sqlite3_str_append(pOut, z, j);
-        sqlite3_str_append(pOut, "\n  ", 3);
+        while( IsSpace(z[i+1]) ){ i++; }
+        sqlite3_str_append(pOut, "\n  ", c=='\n' && z[i+1]==')' ? 1 : 3);
         j = 0;
         nLine++;
-        while( IsSpace(z[i+1]) ){ i++; }
       }
     }
     z[j] = 0;
@@ -30118,6 +30242,12 @@ static int shell_exec(
   eStyle = aModeInfo[pArg->mode.eMode].eStyle;
   if( pArg->mode.bAutoScreenWidth ){
     spec.nScreenWidth = shellScreenWidth();
+  }
+  if( (pArg->mode.mFlags & MFLG_CRLF)!=0
+   && spec.zRowSep!=0 && strcmp(spec.zRowSep, "\r\n")==0
+  ){
+    /* Text-mode output already turns each \n into \r\n */
+    spec.zRowSep = "\n";
   }
   if( spec.eBlob==QRF_BLOB_Auto
    && eStyle!=QRF_STYLE_Json
@@ -32655,9 +32785,11 @@ static void output_reset(ShellState *p){
 #endif
       char *zCmd;
 #ifdef __linux__
-      zCmd = sqlite3_mprintf("%s %s 2>/dev/null", zXdgOpenCmd, p->zTempFile);
+      zCmd = sqlite3_mprintf("%s \"%s\" 2>/dev/null", zXdgOpenCmd, p->zTempFile);
+#elif defined(_WIN32)
+      zCmd = sqlite3_mprintf("%s \"\" \"%s\"", zXdgOpenCmd, p->zTempFile);
 #else
-      zCmd = sqlite3_mprintf("%s %s", zXdgOpenCmd, p->zTempFile);
+      zCmd = sqlite3_mprintf("%s \"%s\"", zXdgOpenCmd, p->zTempFile);
 #endif
       if( system(zCmd) ){
         cli_printf(stderr,"Failed: [%s]\n", zCmd);
@@ -35242,12 +35374,6 @@ static int dotCmdImport(ShellState *p){
       */
       if( z==0 && i==0 ) break;
       /*
-      ** Did we reach end-of-file OR end-of-line before finding any
-      ** columns in ASCII mode?  If so, stop instead of NULL filling
-      ** the remaining columns.
-      */
-      if( p->mode.eMode==MODE_Ascii && (z==0 || z[0]==0) && i==0 ) break;
-      /*
       ** For CSV mode, per RFC 4180, accept EOF in lieu of final
       ** record terminator but only for last field of multi-field row.
       ** (If there are too few fields, it's not valid CSV anyway.)
@@ -35259,6 +35385,10 @@ static int dotCmdImport(ShellState *p){
       if( i<nCol-1 && sCtx.cTerm!=sCtx.cColSep ){
         if( i==0 && (strcmp(z,"\n")==0 || strcmp(z,"\r\n")==0) ){
           /* Ignore trailing \n or \r\n when some other row separator */
+          break;
+        }
+        if( i==0 && z[0]==0 && p->mode.eMode==MODE_Ascii ){
+          /* Ignore empty lines in ASCII mode */
           break;
         }
         cli_printf(stderr,"%s:%d: expected %d columns but found %d"
@@ -35293,7 +35423,16 @@ static int dotCmdImport(ShellState *p){
 
   import_cleanup(&sCtx);
   sqlite3_finalize(pStmt);
-  if( needCommit ) sqlite3_exec(p->db, "COMMIT", 0, 0, 0);
+  if( needCommit && !sqlite3_get_autocommit(p->db) ){
+    /* The COMMIT can fail due to a lock held by another connection or due
+    ** to a deferred constraint. */
+    if( sqlite3_exec(p->db, "COMMIT", 0, 0, 0)!=SQLITE_OK ){
+      shellDatabaseError(p->db);
+      sqlite3_exec(p->db, "ROLLBACK", 0, 0, 0);
+      sCtx.nErr++;
+      sCtx.nRow = 0;
+    }
+  }
   if( eVerbose>0 ){
     cli_printf(p->out,
           "Added %d rows with %d errors using %lld lines of input\n",
@@ -36638,12 +36777,12 @@ static int dotCmdStats(ShellState *p){
       mNew |= CLISTAT_XMEM|CLISTAT_MEM;
     }else if( cli_strcmp(z,"io")==0 ){
       mNew |= CLISTAT_IO;
-    }else if( cli_strcmp(z,"all")==0 ){
-      mNew |= CLISTAT_ALL;
 #ifndef __linux__
       dotCmdError(p, ii, "available only on Linux", 0);
       return 1;
 #endif
+    }else if( cli_strcmp(z,"all")==0 ){
+      mNew |= CLISTAT_ALL;
 #ifdef SQLITE_ENABLE_ZIPVFS_VTAB
     }else if( cli_strcmp(z,"zipvfs")==0 ){
       mNew |= CLISTAT_ZIPVFS;
@@ -37360,6 +37499,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
 #else
       p->mode.mFlags &= ~MFLG_CRLF;
 #endif
+      setCrlfMode(p);
     }
     cli_printf(stderr, "crlf is %s\n", 
        (p->mode.mFlags & MFLG_CRLF)!=0 ? "ON" : "OFF");
@@ -37571,8 +37711,8 @@ static int do_meta_command(const char *zLine, ShellState *p){
     open_db(p, 0);
 
     modeDup(&saved_mode, &p->mode);
-    outputDumpWarning(p, zLike);
     if( (p->shellFlgs & SHFLG_DumpDataOnly)==0 ){
+      outputDumpWarning(p, zLike);
       /* When playing back a "dump", the content might appear in an order
       ** which causes immediate foreign key constraints to be violated.
       ** So disable foreign-key constraint enforcement to prevent problems. */
@@ -37588,6 +37728,17 @@ static int do_meta_command(const char *zLine, ShellState *p){
     sqlite3_exec(p->db, "SAVEPOINT dump; PRAGMA writable_schema=ON", 0, 0, 0);
     p->nErr = 0;
     if( zLike==0 ) zLike = sqlite3_mprintf("true");
+#ifndef SQLITE_OMIT_VIRTUALTABLE
+    if( p->shellFlgs & SHFLG_DumpDataOnly ){
+      /* Omit shadow tables.  Inserting into the virtual table populates
+      ** them, so inserting their content as well would corrupt them. */
+      zLike = sqlite3_mprintf(
+        "(%z) AND name NOT IN (SELECT name FROM pragma_table_list"
+        " WHERE schema='main' AND type='shadow')", zLike
+      );
+      shell_check_oom(zLike);
+    }
+#endif
     zSql = sqlite3_mprintf(
       "SELECT name, type, shell_complete_sql(sql,8) FROM sqlite_schema AS o "
       "WHERE (%s) AND type=='table'"
@@ -38790,7 +38941,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
       rc = 1;
       goto meta_command_exit;
     }
-    rc = sqlite3_open(zSrcFile, &pSrc);
+    rc = sqlite3_open_v2(zSrcFile, &pSrc, SQLITE_OPEN_READWRITE, 0);
     if( rc!=SQLITE_OK ){
       cli_printf(stderr,"Error: cannot open \"%s\"\n", zSrcFile);
       close_db(pSrc);
@@ -38970,7 +39121,7 @@ static int do_meta_command(const char *zLine, ShellState *p){
         sqlite3_str_appendall(pSql, "lower(tbl_name)");
       }
       if( bGlob ){
-        sqlite3_str_appendf(pSql, " GLOB %Q AND ", zName);
+        sqlite3_str_appendf(pSql, " GLOB lower(%Q) AND ", zName);
       }else{
         sqlite3_str_appendf(pSql, " LIKE %Q ESCAPE '\\' AND ", zName);
       }
@@ -40802,6 +40953,10 @@ static int process_input(ShellState *p, const char *zSrc){
       seenInterrupt = 0;
     }
     p->lineno++;
+    if( p->lineno==1 && strncmp(zLine,"\xef\xbb\xbf",3)==0 ){
+      /* Remove a UTF-8 BOM from the start of the input. */
+      memmove(zLine, zLine+3, strlen(zLine+3)+1);
+    }
     if( nSql==0 && line_is_all_whitespace(zLine) ){
       /* Just swallow single-line whitespace */
       echo_group_input(p, zLine);
@@ -42032,15 +42187,15 @@ int SQLITE_CDECL main(int argc, char **argv){
     }else if( cli_strcmp(z,"-lookaside")==0 ){
       i+=2;
     }else if( cli_strcmp(z,"-threadsafe")==0 ){
-      i+=2;
+      i++;
     }else if( cli_strcmp(z,"-nonce")==0 ){
-      i += 2;
+      i++;
     }else if( cli_strcmp(z,"-mmap")==0 ){
       i++;
     }else if( cli_strcmp(z,"-memtrace")==0 ){
-      i++;
+      /* already handled */
     }else if( cli_strcmp(z,"-pcachetrace")==0 ){
-      i++;
+      /* already handled */
 #ifdef SQLITE_ENABLE_SORTER_REFERENCES
     }else if( cli_strcmp(z,"-sorterref")==0 ){
       i++;
@@ -42050,13 +42205,13 @@ int SQLITE_CDECL main(int argc, char **argv){
     }else if( cli_strcmp(z,"-vfs")==0 ){
       i++;
     }else if( cli_strcmp(z,"-vfstrace")==0 ){
-      i++;
+      /* already handled */
 #ifdef SQLITE_ENABLE_MULTIPLEX
     }else if( cli_strcmp(z,"-multiplex")==0 ){
-      i++;
+      /* already handled */
 #endif
     }else if( cli_strcmp(z,"-cmdline-edit")==0 ){
-      i+=2;
+      i++;
     }else if( cli_strcmp(z,"-help")==0 ){
       usage(1);
     }else if( cli_strcmp(z,"-cmd")==0 ){
